@@ -5,3 +5,8 @@ services:
     plan: free
     buildCommand: "true"
     startCommand: python fpl_intel.py
+    envVars:
+      - key: GROQ_API_KEY
+        sync: false
+      - key: APP_PASSWORD
+        sync: false
