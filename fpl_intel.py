@@ -238,7 +238,7 @@ def analyse(team_id, ft_override=None, swaps=()):
         ticker=ticker, retro=retro(players, nxt, boot["events"]))
 
 def norm(t):
-    return unicodedata.normalize("NFKD", t).encode("ascii", "ignore").decode().lower().strip()
+    return unicodedata.normalize("NFKD", t.lower().replace("ø", "o")).encode("ascii", "ignore").decode().lower().strip()
 
 def find(name, pool):
     n = norm(name)
@@ -317,7 +317,7 @@ h1,h2{line-height:1.1}h2{margin-top:36px;border-bottom:3px solid #963cff;padding
 td,th{padding:6px 8px;border-bottom:1px solid #ffffff22;text-align:left;white-space:nowrap}b.x{color:#00ff87}input,button{font:inherit;padding:8px;border-radius:4px;border:0}
 button{background:#00ff87;color:#22002a;font-weight:bold}.big{font-size:64px;color:#00ff87;font-weight:bold}meter{width:120px}
 .d1,.d2{background:#017a45}.d3{background:#55505c}.d4{background:#b01657}.d5{background:#70002f}nav{position:sticky;top:0;background:#22002a;overflow-x:auto;white-space:nowrap}nav a{display:inline-block;color:#00ff87;padding:10px}input{max-width:100%}.w{background:#ffd23f;color:#222;padding:8px}</style>
-<main><h1>FPL Intelligence</h1><nav id="n"></nav><input id="id" inputmode="numeric" placeholder="ID da equipa"> <input id="ft" size="12" placeholder="FT (opcional)"> <button onclick="go()">Analisar equipa</button><div id="o"></div><h2>Chat</h2><div id="c"></div><p><input id="q" placeholder="Ex.: vendi X e comprei Y" style="width:60%" onkeydown="if(event.key=='Enter')send()"> <button id="b" onclick="send()">Enviar</button></p><input id="pw" type="password" placeholder="Palavra-passe do chat"> <button onclick="reset()">Limpar chat e alterações</button></main>
+<main><h1>FPL Intelligence</h1><nav id="n"></nav><input id="id" inputmode="numeric" placeholder="ID da equipa"> <input id="ft" size="12" placeholder="FT (opcional)"> <button onclick="go()">Analisar equipa</button><div id="o"></div><div id="cb" hidden><h2>Chat</h2><div id="c"></div><p><input id="q" placeholder="Ex.: vendi X e comprei Y" style="width:60%" onkeydown="if(event.key=='Enter')send()"> <button id="b" onclick="send()">Enviar</button></p><input id="pw" type="password" placeholder="Palavra-passe do chat"> <button onclick="reset()">Limpar chat e alterações</button></div></main>
 <script>
 const $=i=>document.getElementById(i),e=s=>String(s??'').replace(/[&<>"]/g,c=>'&#'+c.charCodeAt()+';'),P=['','GR','DEF','MED','AVA'];
 const tab=(h,r)=>'<div class="s"><table><tr>'+h.map(x=>'<th>'+x).join('')+r.map(c=>'<tr>'+c.map(x=>'<td>'+x).join('')).join('')+'</table></div>';
@@ -335,14 +335,16 @@ function extras(d){D=d;const all=[...d.xi,...d.bench],k='hist'+$('id').value,h=J
 if(new Date(d.deadline)>new Date())h[d.gw]={r:d.rating,p:Object.fromEntries(all.map(p=>[p.id,p.next]))};localStorage.setItem(k,JSON.stringify(h));
 $('o').innerHTML+='<h2>Capitães</h2>'+tab(['Jogador','xP','±','Titular'],[...d.xi].sort((a,b)=>b.next-a.next).slice(0,3).map(p=>[e(p.name),p.next,p.sd,p.start+'%']))+
 '<h2>Histórico</h2>'+tab(['GW','Rating','Erro médio'],Object.entries(h).map(([g,v])=>{const re=d.real[g],x=re?Object.entries(v.p).map(([i,n])=>Math.abs(n-(re[i]??0))):[];return[g,v.r,x.length?(x.reduce((a,b)=>a+b,0)/x.length).toFixed(2):'–']}))+
-'<h2>Rival</h2><input id="rv" inputmode="numeric" placeholder="ID do rival"> <button onclick="rival()">Comparar</button><div id="rr"></div><p><button onclick="copy()">Copiar resumo</button>';
-$('n').innerHTML=[...document.querySelectorAll('h2')].map((x,i)=>{x.id='s'+i;return'<a href="#s'+i+'">'+e(x.textContent.split(':')[0])+'</a>'}).join('')}
+'<h2>Rival</h2><input id="rv" inputmode="numeric" placeholder="ID do rival"> <button onclick="rival()">Comparar</button><div id="rr"></div><p><button onclick="copy()">Copiar resumo</button><h2>Transferências</h2><p>Já fizeste uma na FPL? Regista-a aqui ('+S.length+' registada(s)).</p><input id="sai" placeholder="Sai (nome)"> <input id="entra" placeholder="Entra (nome)"> <button onclick="reg()">Registar</button> <button onclick="reset()">Anular registos</button><p id="te"></p>';
+$('n').innerHTML=[...document.querySelectorAll('h2')].filter(x=>x.offsetParent).map((x,i)=>{x.id='s'+i;return'<a href="#s'+i+'">'+e(x.textContent.split(':')[0])+'</a>'}).join('')}
 async function rival(){const r=await(await fetch('/api?id='+encodeURIComponent($('rv').value))).json();if(r.error){$('rr').textContent=r.error;return}
 const m=[...D.xi,...D.bench],t=[...r.xi,...r.bench],has=(l,p)=>l.some(q=>q.id==p.id),x=l=>e(l.map(p=>p.name+' ('+p.next+')').join(', ')||'nenhum'),sum=d=>d.xi.reduce((a,p)=>a+p.next,d.cap.next).toFixed(1);
 $('rr').innerHTML=`<p>xP com onze óptimo: tu ${sum(D)}, rival ${sum(r)}.<p>Só teus: ${x(m.filter(p=>!has(t,p)))}<p>Só dele: ${x(t.filter(p=>!has(m,p)))}`}
 function copy(){const f=l=>l.map(p=>`${p.name} (${p.club}, £${p.price}, xP ${p.next}, titular ${p.start}%)`).join('; ');navigator.clipboard.writeText(`Analisa a minha equipa FPL, GW${D.gw}. Banco £${D.bank}m, FT ${D.ft}. Onze: ${f(D.xi)}. Banco: ${f(D.bench)}. Sugestão do modelo: ${D.advice}`).then(()=>alert('Copiado'))}
+async function reg(){const u=new URLSearchParams({id:$('id').value,ft:$('ft').value,swaps:S.map(x=>x.join('-')).join(),sai:$('sai').value,entra:$('entra').value}),d=await(await fetch('/api?'+u)).json();
+if(d.error){$('te').textContent=d.error;return}S=d.swaps;save();go()}
 async function go(){localStorage.setItem('fplid',$('id').value);$('o').textContent='A analisar…';const r=await fetch('/api?id='+encodeURIComponent($('id').value)+'&ft='+encodeURIComponent($('ft').value)+'&swaps='+S.map(x=>x.join('-')).join()),d=await r.json();
-if(d.error){$('o').textContent=d.error;return}
+if(d.error){$('o').textContent=d.error;return}$('cb').hidden=!d.chat;
 const all=[...d.xi,...d.bench],news=all.filter(p=>p.news);
 $('o').innerHTML=(d.demo?'<p class="w">DEMONSTRAÇÃO: jogadores, equipas e números são fictícios.</p>':'')+
 `<h2>Relatório GW${d.gw}: ${e(d.info.name)}</h2><p>Prazo: ${new Date(d.deadline).toLocaleString('pt-PT')}. Banco £${d.bank}m, ${d.ft} transferência(s) (estimativa). Pontos ${d.info.points??'–'}, ranking ${d.info.rank??'–'}.<br><small>Fonte: API oficial FPL, lida em ${d.updated}. Ratings e xP são previsões deste modelo.</small></p>
@@ -375,7 +377,15 @@ class Handler(BaseHTTPRequestHandler):
                 ft = q.get("ft", [""])[0]
                 sw = [[int(n) for n in x.split("-")] for x in q.get("swaps", [""])[0].split(",") if x]
                 d = analyse(tid, max(0, min(5, int(ft))) if ft else None, sw)
+                if q.get("sai"):  # transferência registada à mão
+                    mine = d["xi"] + d["bench"]
+                    old = find(q["sai"][0], mine)
+                    new = find(q.get("entra", [""])[0], [p for p in d["players"].values() if p["pos"] == old["pos"]])
+                    if new["id"] in [p["id"] for p in mine]:
+                        raise ValueError(f"{new['name']} já está no plantel.")
+                    d = analyse(tid, max(0, min(5, int(ft))) if ft else None, d["swaps"] + [[old["id"], new["id"]]])
                 d.pop("players")
+                d["chat"] = bool(os.environ.get("GROQ_API_KEY"))
                 body = json.dumps(d)
             except Exception as ex:
                 code, body = 400, json.dumps({"error": f"Não foi possível analisar: {ex}"})
