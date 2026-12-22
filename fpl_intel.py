@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """FPL Intelligence v0.1 (Python 3.9+, sem dependências).
 Uso: python fpl_intel.py  (depois abrir http://127.0.0.1:8000)"""
-import json, math, os, random, sqlite3, sys, webbrowser, time, urllib.request
+import hmac, json, math, os, unicodedata, re, urllib.error, random, sqlite3, sys, webbrowser, time, urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
@@ -22,7 +22,12 @@ def get(path):
 def num(x):
     return float(x or 0)
 
-def model(boot, fixtures, first_gw):
+def model(boot, fixtures, first_gw, live=()):
+    last, rec = [g for g, _ in live], {}
+    for _, els in live:
+        for x in els:
+            r = rec.setdefault(x["id"], [0, 0])
+            r[0] += x["stats"]["minutes"]; r[1] += x["stats"].get("starts", 0)
     teams = {t["id"]: t for t in boot["teams"]}
     played = {t: sum(f["finished"] and t in (f["team_h"], f["team_a"]) for f in fixtures) for t in teams}
     gws = list(range(first_gw, min(first_gw + H, 39)))
@@ -46,6 +51,10 @@ def model(boot, fixtures, first_gw):
         avail = ch / 100 if ch is not None else (1 if p["status"] == "a" else 0)
         share = min(m / (90 * n), 1)
         start = min(p.get("starts", 0) / n, 1)
+        rn = sum(f["finished"] and f["event"] in last and p["team"] in (f["team_h"], f["team_a"]) for f in fixtures)
+        if rn and p["id"] in rec:  # 65% minutos recentes
+            share = .35 * share + .65 * min(rec[p["id"]][0] / (90 * rn), 1)
+            start = .35 * start + .65 * min(rec[p["id"]][1] / rn, 1)
         def rate(total, prior):  # per 90, com encolhimento (450 min)
             return (num(total) + prior * 5) / (m / 90 + 5)
         xg = rate(p.get("expected_goals"), [0, .04, .12, .35][pos - 1])
@@ -56,6 +65,7 @@ def model(boot, fixtures, first_gw):
         dc = num(p.get("defensive_contribution_per_90")) * min(m / 450, 1)
         thr = 10 if pos == 2 else 12
         pdc = 0 if pos == 1 else 1 - sum(math.exp(-dc) * dc**k / math.factorial(k) for k in range(thr))
+        sv = sum(math.exp(-saves) * saves**k / math.factorial(k) * (k // 3) for k in range(20))
         xp, var = {}, 0
         for i, g in enumerate(gws):
             # pressuposto: a disponibilidade recupera 20 p.p. por jornada (excepto saídas)
@@ -68,8 +78,8 @@ def model(boot, fixtures, first_gw):
                 lam = xgc[p["team"]] * (1 - (3 - diff) * .15) * (.9 if home else 1.1)
                 cs, gp, cp = math.exp(-lam), [10, 6, 5, 4][pos - 1], [4, 4, 1, 0][pos - 1]
                 mf = a * share
-                total += (p60 + pany + mf * (xg * att * gp + xa * att * 3 + saves / 3 + bonus - yellow)
-                          + p60 * (cs * cp + 2 * pdc - (lam / 2 if pos < 3 else 0)))
+                total += (p60 + pany + mf * (xg * att * gp + xa * att * 3 + sv + bonus - yellow)
+                          + p60 * (cs * cp + 2 * pdc - (lam / 2 - (1 - math.exp(-2 * lam)) / 4 if pos < 3 else 0)))
                 if i == 0:
                     var += mf * (xg * att * gp * gp + xa * att * 9) + p60 * cs * (1 - cs) * cp * cp + 4 * pany * (1 - p60) + 1
             xp[g] = round(max(total, 0), 2)
@@ -79,11 +89,11 @@ def model(boot, fixtures, first_gw):
             start=round(100 * avail * start), conf="alta" if m > 900 and avail == 1 else "média" if m > 360 and avail >= .75 else "baixa",
             news=p.get("news", ""), news_at=(p.get("news_added") or "")[:16].replace("T", " "), minutes=m)
     for pos in range(1, 5):
-        pool = sorted(q["total"] for q in players.values() if q["pos"] == pos)
+        pool = sorted(q["total"] for q in players.values() if q["pos"] == pos and q["minutes"] >= 180)
         for q in players.values():
             if q["pos"] == pos:
-                q["rating"] = round(100 * sum(v < q["total"] for v in pool) / max(len(pool) - 1, 1))
-    ticker = [dict(club=teams[t]["short_name"], avg=sum(d for g in gws for _, d, _ in cal[t][g]) / max(1, sum(len(cal[t][g]) for g in gws)),
+                q["rating"] = round(100 * sum(v < q["total"] for v in pool) / max(len(pool), 1))
+    ticker = [dict(club=teams[t]["short_name"], avg=sum(d for g in gws for _, d, _ in cal[t][g]) / max(1, sum(len(cal[t][g]) for g in gws)) or 5,
         gws=[[[teams[o]["short_name"] + (" (C)" if h else " (F)"), d] for o, d, h in cal[t][g]] for g in gws]) for t in teams]
     return players, gws, sorted(ticker, key=lambda r: r["avg"])
 
@@ -165,7 +175,7 @@ def demo():
     squad = [1, 21] + [43, 63, 83, 103, 123] + [150, 170, 190, 210, 230] + [257, 277, 297]
     return dict(teams=teams, elements=els, events=ev), fx, squad
 
-def analyse(team_id, ft_override=None):
+def analyse(team_id, ft_override=None, swaps=()):
     if DEMO:
         boot, fx, ids = demo()
     else:
@@ -173,7 +183,8 @@ def analyse(team_id, ft_override=None):
     nxt = next((e["id"] for e in boot["events"] if e["is_next"]), None)
     if not nxt:
         raise ValueError("Não há próxima Gameweek.")
-    players, gws, ticker = model(boot, fx, nxt)
+    live = [] if DEMO else [(g, get(f"event/{g}/live/")["elements"]) for g in [e["id"] for e in boot["events"] if e["finished"]][-5:]]
+    players, gws, ticker = model(boot, fx, nxt, live)
     if DEMO:
         info, bank, ft, chips = dict(name="Equipa de demonstração"), 1.0, 1, []
     else:
@@ -188,6 +199,12 @@ def analyse(team_id, ft_override=None):
         bank, ft, chips = picks["entry_history"]["bank"] / 10, free_transfers(hist), hist["chips"]
         info = dict(name=e["name"], points=e["summary_overall_points"], rank=e["summary_overall_rank"])
     ft = ft_override if ft_override is not None else ft
+    done = []  # transferências que o utilizador comunicou ao chat
+    for o, i in swaps:
+        if o in ids and i in players and i not in ids:
+            ids[ids.index(o)] = i
+            bank, ft = round(bank + players[o]["price"] - players[i]["price"], 1), max(ft - 1, 0)
+            done.append([o, i])
     squad = [players[i] for i in ids]
     _, xi, bench, cap, vice = lineup(squad, nxt)
     moves = transfers(squad, players, gws, bank)
@@ -195,7 +212,7 @@ def analyse(team_id, ft_override=None):
     top = max(p["next"] for p in players.values()) or 1
     cats = {"Onze inicial": avg([p["rating"] for p in xi]), "Banco": avg([p["rating"] for p in bench]),
         "Ataque": avg([p["rating"] for p in xi if p["pos"] > 2]), "Defesa": avg([p["rating"] for p in xi if p["pos"] < 3]),
-        "Titularidade": avg([p["start"] for p in xi]), "Calendário": avg([100 * (5 - next(r["avg"] for r in ticker if r["club"] == p["club"])) / 3 for p in xi]),
+        "Titularidade": avg([p["start"] for p in xi]), "Calendário": avg([min(100, 100 * (5 - next(r["avg"] for r in ticker if r["club"] == p["club"])) / 3) for p in xi]),
         "Capitão": round(100 * cap["next"] / top), "Diferenciação": round(100 - min(100, sum(p["own"] for p in xi) / 11 * 2))}
     weights = [.3, .08, .12, .1, .15, .12, .1, .03]
     rating = round(sum(min(v, 100) * w for v, w in zip(cats.values(), weights)))
@@ -215,23 +232,116 @@ def analyse(team_id, ft_override=None):
         chip.append("O 1.º conjunto de chips expira no prazo da GW19 (2 jan. 2027, 13:30 GMT). Não os deixes perder.")
     ev = next(e for e in boot["events"] if e["id"] == nxt)
     market = [p for p in players.values() if p["id"] not in ids and p["start"] >= 60]
-    return dict(demo=DEMO, info=info, gw=nxt, gws=gws, deadline=ev["deadline_time"], updated=datetime.now().strftime("%d/%m/%Y %H:%M"),
+    return dict(real={g: {x["id"]: x["stats"]["total_points"] for x in els} for g, els in live}, players=players, swaps=done, demo=DEMO, info=info, gw=nxt, gws=gws, deadline=ev["deadline_time"], updated=datetime.now().strftime("%d/%m/%Y %H:%M"),
         bank=bank, ft=ft, rating=rating, cats=cats, xi=xi, bench=bench, cap=cap, vice=vice, moves=moves, advice=advice, chips=chip,
         diffs=sorted([p for p in market if p["own"] < 10], key=lambda p: -p["total"])[:8], top=sorted(market, key=lambda p: -p["total"])[:8],
         ticker=ticker, retro=retro(players, nxt, boot["events"]))
 
-PAGE = r"""<!doctype html><html lang="pt-PT"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>FPL Intelligence</title>
+def norm(t):
+    return unicodedata.normalize("NFKD", t).encode("ascii", "ignore").decode().lower().strip()
+
+def find(name, pool):
+    n = norm(name)
+    hit = [p for p in pool if norm(p["name"]) == n] or [p for p in pool if n and n in norm(p["name"])]
+    if len(hit) != 1:
+        raise ValueError(f"'{name}': " + ("vários jogadores: " + ", ".join(f"{p['name']} ({p['club']})" for p in hit[:6]) if hit else "não encontrado"))
+    return hit[0]
+
+hits = []
+
+def groq(body):
+    req = urllib.request.Request("https://api.groq.com/openai/v1/chat/completions", json.dumps(body).encode(),
+        {"Authorization": "Bearer " + os.environ["GROQ_API_KEY"], "Content-Type": "application/json", "User-Agent": "fpl-intel"})
+    try:
+        return json.load(urllib.request.urlopen(req, timeout=90))["choices"][0]["message"]
+    except urllib.error.HTTPError as ex:
+        raise ValueError("limite gratuito atingido, espera um minuto." if ex.code in (413, 429) else f"Groq respondeu {ex.code}.")
+
+def tool(name, desc, *args):
+    return {"type": "function", "function": {"name": name, "description": desc, "parameters": {"type": "object", "properties": {a: {"type": "string"} for a in args}, "required": list(args)}}}
+
+TOOLS = [tool("registar_transferencia", "Só para transferências que o utilizador confirma já ter feito na FPL; nunca para hipóteses.", "sai", "entra"),
+    tool("pesquisar_noticias", "Pesquisa notícias actuais na web.", "pergunta")]
+
+def brief(d):
+    f = lambda p: f"{p['name']} {p['club']} {['', 'GR', 'DEF', 'MED', 'AVA'][p['pos']]} £{p['price']} xP {p['next']}/{p['total']} tit {p['start']}% posse {p['own']}" + (f" [{p['news'][:80]}]" if p["news"] else "")
+    return "\n".join([f"GW{d['gw']} prazo {d['deadline']} banco {d['bank']} FT {d['ft']} rating {d['rating']} {d['info']}", "ONZE: " + "; ".join(map(f, d["xi"])),
+        "BANCO: " + "; ".join(map(f, d["bench"])), f"Capitão {d['cap']['name']}, vice {d['vice']['name']}. {d['advice']}", "ALVOS: " + "; ".join(map(f, d["top"][:5])),
+        "DIFERENCIAIS: " + "; ".join(map(f, d["diffs"][:4])), "CALENDÁRIO mais fácil: " + ", ".join(f"{t['club']} {t['avg']:.1f}" for t in d["ticker"][:6]), *d["chips"]])
+
+def chat(q):
+    if not os.environ.get("GROQ_API_KEY"):
+        raise ValueError("Falta GROQ_API_KEY no servidor. Usa o botão Copiar resumo.")
+    hits[:] = [t for t in hits if time.time() - t < 600]
+    if len(hits) >= 30:
+        raise ValueError("Demasiados pedidos, espera uns minutos.")
+    hits.append(time.time())
+    secret = os.environ.get("APP_PASSWORD", "")
+    if "PORT" in os.environ and not secret:
+        raise ValueError("Define APP_PASSWORD no servidor.")
+    if secret and not hmac.compare_digest(secret.encode(), str(q.get("password", "")).encode()):
+        raise ValueError("Palavra-passe do chat incorrecta.")
+    tid, ft = str(q.get("id", "")), int(q["ft"]) if q.get("ft") else None
+    if not DEMO and not tid.isdigit():
+        raise ValueError("Introduz primeiro o ID da equipa.")
+    d, links = analyse(tid, ft, q.get("swaps", [])), []
+    msgs = [{"role": "assistant" if m["role"] == "assistant" else "user", "content": str(m["content"])[:600]} for m in q["messages"][-6:]]
+    for step in range(3):
+        system = ("Analista FPL crítico e independente. Português de Portugal, curto. Usa só os dados abaixo (xP é de um modelo não validado) ou pesquisa; nunca inventes. "
+            f"Hoje {datetime.now():%d/%m/%Y}.{' DADOS FICTÍCIOS.' if DEMO else ''}\n" + brief(d))
+        r = groq({"model": os.environ.get("CHAT_MODEL", "openai/gpt-oss-120b"), "messages": [{"role": "system", "content": system}] + msgs,
+            "tools": TOOLS, "tool_choice": "auto" if step < 2 else "none", "reasoning_effort": "low", "max_completion_tokens": 1200})
+        calls = r.get("tool_calls")
+        if not calls:
+            break
+        msgs.append({"role": "assistant", "content": r.get("content") or "", "tool_calls": calls})
+        for c in calls:
+            try:
+                a = json.loads(c["function"]["arguments"])
+                if c["function"]["name"] == "pesquisar_noticias":
+                    out = groq({"model": "groq/compound-mini", "messages": [{"role": "user", "content": "Premier League, responde curto com data e URL das fontes: " + a["pergunta"][:300]}]})["content"][:2000]
+                    links += [[u, u] for u in re.findall(r"https://[^\s)\]>】]+", out)]
+                else:
+                    old = find(a["sai"], d["xi"] + d["bench"])
+                    new = find(a["entra"], [p for p in d["players"].values() if p["pos"] == old["pos"]])
+                    d = analyse(tid, ft, d["swaps"] + [[old["id"], new["id"]]])
+                    out = f"Registado: {old['name']} -> {new['name']}."
+            except Exception as ex:
+                out = f"Erro: {ex}"
+            msgs.append({"role": "tool", "tool_call_id": c["id"], "content": out})
+    return dict(reply=r.get("content") or "Sem resposta, tenta de novo.", swaps=d["swaps"], links=links[:5])
+
+PAGE = r"""<!doctype html><html lang="pt-PT"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="manifest" href="/manifest.json"><title>FPL Intelligence</title>
 <style>body{margin:0;background:#22002a;color:#f5effa;font:15px/1.5 "Trebuchet MS",sans-serif}main{max-width:1000px;margin:auto;padding:16px}
 h1,h2{line-height:1.1}h2{margin-top:36px;border-bottom:3px solid #963cff;padding-bottom:6px}.s{overflow-x:auto}table{border-collapse:collapse;width:100%}
 td,th{padding:6px 8px;border-bottom:1px solid #ffffff22;text-align:left;white-space:nowrap}b.x{color:#00ff87}input,button{font:inherit;padding:8px;border-radius:4px;border:0}
 button{background:#00ff87;color:#22002a;font-weight:bold}.big{font-size:64px;color:#00ff87;font-weight:bold}meter{width:120px}
-.d1,.d2{background:#017a45}.d3{background:#55505c}.d4{background:#b01657}.d5{background:#70002f}.w{background:#ffd23f;color:#222;padding:8px}</style>
-<main><h1>FPL Intelligence</h1><input id="id" inputmode="numeric" placeholder="ID da equipa"> <input id="ft" size="12" placeholder="FT (opcional)"> <button onclick="go()">Analisar equipa</button><div id="o"></div></main>
+.d1,.d2{background:#017a45}.d3{background:#55505c}.d4{background:#b01657}.d5{background:#70002f}nav{position:sticky;top:0;background:#22002a;overflow-x:auto;white-space:nowrap}nav a{display:inline-block;color:#00ff87;padding:10px}input{max-width:100%}.w{background:#ffd23f;color:#222;padding:8px}</style>
+<main><h1>FPL Intelligence</h1><nav id="n"></nav><input id="id" inputmode="numeric" placeholder="ID da equipa"> <input id="ft" size="12" placeholder="FT (opcional)"> <button onclick="go()">Analisar equipa</button><div id="o"></div><h2>Chat</h2><div id="c"></div><p><input id="q" placeholder="Ex.: vendi X e comprei Y" style="width:60%" onkeydown="if(event.key=='Enter')send()"> <button id="b" onclick="send()">Enviar</button></p><input id="pw" type="password" placeholder="Palavra-passe do chat"> <button onclick="reset()">Limpar chat e alterações</button></main>
 <script>
 const $=i=>document.getElementById(i),e=s=>String(s??'').replace(/[&<>"]/g,c=>'&#'+c.charCodeAt()+';'),P=['','GR','DEF','MED','AVA'];
 const tab=(h,r)=>'<div class="s"><table><tr>'+h.map(x=>'<th>'+x).join('')+r.map(c=>'<tr>'+c.map(x=>'<td>'+x).join('')).join('')+'</table></div>';
 const squad=(l,d)=>tab(['Jogador','Pos','Rating','GW (±)','5 GW','Titular','Forma','xGI/90','£','Posse','Confiança'],l.map(p=>[e(p.name)+' <small>'+p.club+'</small>'+(p.id==d.cap.id?' (C)':p.id==d.vice.id?' (V)':''),P[p.pos],p.rating,'<b class="x">'+p.next+'</b> ±'+p.sd,p.total,p.start+'%',p.form,p.xgi,p.price,p.own.toFixed(1)+'%',p.conf]));
-async function go(){localStorage.setItem('fplid',$('id').value);$('o').textContent='A analisar…';const r=await fetch('/api?id='+encodeURIComponent($('id').value)+'&ft='+encodeURIComponent($('ft').value)),d=await r.json();
+let S=JSON.parse(localStorage.getItem('swaps')||'[]'),H=JSON.parse(localStorage.getItem('chat')||'[]');
+function show(extra){$('c').innerHTML=H.map(m=>'<p style="white-space:pre-wrap"><b>'+(m.role=='user'?'Tu':'Analista')+':</b> '+e(m.content)+(m.links||[]).map(l=>'<br><a style="color:#00ff87" target="_blank" rel="noopener" href="'+e(l[0])+'">'+e(l[1])+'</a>').join('')).join('')+(extra?'<p>'+e(extra):'')}
+function save(){localStorage.setItem('swaps',JSON.stringify(S));localStorage.setItem('chat',JSON.stringify(H.slice(-30)))}
+function reset(){S=[];H=[];save();show();go()}
+async function send(){const t=$('q').value.trim();if(!t||$('b').disabled)return;$('b').disabled=true;H.push({role:'user',content:t});show('A pensar…');
+try{const d=await(await fetch('/chat',{method:'POST',body:JSON.stringify({id:$('id').value,ft:$('ft').value,password:$('pw').value,swaps:S,messages:H})})).json();
+if(d.error)throw Error(d.error);const changed=JSON.stringify(S)!=JSON.stringify(d.swaps);S=d.swaps;H.push({role:'assistant',content:d.reply,links:d.links});$('q').value='';save();show();if(changed)go()}
+catch(x){H.pop();show(x.message)}$('b').disabled=false}
+let D;
+function extras(d){D=d;const all=[...d.xi,...d.bench],k='hist'+$('id').value,h=JSON.parse(localStorage.getItem(k)||'{}');
+if(new Date(d.deadline)>new Date())h[d.gw]={r:d.rating,p:Object.fromEntries(all.map(p=>[p.id,p.next]))};localStorage.setItem(k,JSON.stringify(h));
+$('o').innerHTML+='<h2>Capitães</h2>'+tab(['Jogador','xP','±','Titular'],[...d.xi].sort((a,b)=>b.next-a.next).slice(0,3).map(p=>[e(p.name),p.next,p.sd,p.start+'%']))+
+'<h2>Histórico</h2>'+tab(['GW','Rating','Erro médio'],Object.entries(h).map(([g,v])=>{const re=d.real[g],x=re?Object.entries(v.p).map(([i,n])=>Math.abs(n-(re[i]??0))):[];return[g,v.r,x.length?(x.reduce((a,b)=>a+b,0)/x.length).toFixed(2):'–']}))+
+'<h2>Rival</h2><input id="rv" inputmode="numeric" placeholder="ID do rival"> <button onclick="rival()">Comparar</button><div id="rr"></div><p><button onclick="copy()">Copiar resumo</button>';
+$('n').innerHTML=[...document.querySelectorAll('h2')].map((x,i)=>{x.id='s'+i;return'<a href="#s'+i+'">'+e(x.textContent.split(':')[0])+'</a>'}).join('')}
+async function rival(){const r=await(await fetch('/api?id='+encodeURIComponent($('rv').value))).json();if(r.error){$('rr').textContent=r.error;return}
+const m=[...D.xi,...D.bench],t=[...r.xi,...r.bench],has=(l,p)=>l.some(q=>q.id==p.id),x=l=>e(l.map(p=>p.name+' ('+p.next+')').join(', ')||'nenhum'),sum=d=>d.xi.reduce((a,p)=>a+p.next,d.cap.next).toFixed(1);
+$('rr').innerHTML=`<p>xP com onze óptimo: tu ${sum(D)}, rival ${sum(r)}.<p>Só teus: ${x(m.filter(p=>!has(t,p)))}<p>Só dele: ${x(t.filter(p=>!has(m,p)))}`}
+function copy(){const f=l=>l.map(p=>`${p.name} (${p.club}, £${p.price}, xP ${p.next}, titular ${p.start}%)`).join('; ');navigator.clipboard.writeText(`Analisa a minha equipa FPL, GW${D.gw}. Banco £${D.bank}m, FT ${D.ft}. Onze: ${f(D.xi)}. Banco: ${f(D.bench)}. Sugestão do modelo: ${D.advice}`).then(()=>alert('Copiado'))}
+async function go(){localStorage.setItem('fplid',$('id').value);$('o').textContent='A analisar…';const r=await fetch('/api?id='+encodeURIComponent($('id').value)+'&ft='+encodeURIComponent($('ft').value)+'&swaps='+S.map(x=>x.join('-')).join()),d=await r.json();
 if(d.error){$('o').textContent=d.error;return}
 const all=[...d.xi,...d.bench],news=all.filter(p=>p.news);
 $('o').innerHTML=(d.demo?'<p class="w">DEMONSTRAÇÃO: jogadores, equipas e números são fictícios.</p>':'')+
@@ -245,8 +355,8 @@ $('o').innerHTML=(d.demo?'<p class="w">DEMONSTRAÇÃO: jogadores, equipas e núm
 '<h2>Chips</h2>'+d.chips.map(c=>'<p>'+e(c)).join('')+
 '<h2>Melhores alvos</h2>'+squad(d.top,d)+'<h2>Diferenciais (menos de 10% de posse)</h2>'+squad(d.diffs,d)+
 '<h2>Calendário</h2>'+tab(['Clube',...d.gws.map(g=>'GW'+g)],d.ticker.map(t=>[t.club,...t.gws.map(w=>w.length?w.map(f=>`<span class="d${f[1]}">&nbsp;${f[0]}&nbsp;</span>`).join(' '):'Blank')]))+
-'<h2>Precisão do modelo</h2>'+(d.retro.length?tab(['GW','Jogadores','MAE','RMSE'],d.retro.map(x=>[x.gw,x.n,x.mae,x.rmse])):'<p>Ainda sem jornadas avaliadas. As previsões desta jornada ficam guardadas antes do prazo.</p>')}
-$('id').value=localStorage.getItem('fplid')||'';if($('id').value)go();
+'<h2>Precisão do modelo</h2>'+(d.retro.length?tab(['GW','Jogadores','MAE','RMSE'],d.retro.map(x=>[x.gw,x.n,x.mae,x.rmse])):'<p>Ainda sem jornadas avaliadas. As previsões desta jornada ficam guardadas antes do prazo.</p>');extras(d)}
+$('id').value=localStorage.getItem('fplid')||'';show();if($('id').value)go();
 </script></html>"""
 
 class Handler(BaseHTTPRequestHandler):
@@ -254,6 +364,8 @@ class Handler(BaseHTTPRequestHandler):
         url, code, kind = urlparse(self.path), 200, "application/json"
         if url.path == "/":
             body, kind = PAGE, "text/html"
+        elif url.path == "/manifest.json":
+            body = json.dumps({"name": "FPL Intelligence", "short_name": "FPL", "start_url": "/", "display": "standalone", "background_color": "#22002a", "theme_color": "#22002a"})
         elif url.path == "/api":
             q = parse_qs(url.query)
             try:
@@ -261,7 +373,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not DEMO and not tid.isdigit():
                     raise ValueError("Introduz o ID numérico (está no URL da página Points no site da FPL).")
                 ft = q.get("ft", [""])[0]
-                body = json.dumps(analyse(tid, max(0, min(5, int(ft))) if ft else None))
+                sw = [[int(n) for n in x.split("-")] for x in q.get("swaps", [""])[0].split(",") if x]
+                d = analyse(tid, max(0, min(5, int(ft))) if ft else None, sw)
+                d.pop("players")
+                body = json.dumps(d)
             except Exception as ex:
                 code, body = 400, json.dumps({"error": f"Não foi possível analisar: {ex}"})
         else:
@@ -270,6 +385,20 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", kind + "; charset=utf-8")
         self.end_headers()
         self.wfile.write(body.encode())
+
+    def do_POST(self):
+        code = 200
+        try:
+            size = int(self.headers.get("Content-Length", 0))
+            if self.path != "/chat" or size > 100_000:
+                raise ValueError("Pedido inválido.")
+            body = chat(json.loads(self.rfile.read(size)))
+        except Exception as ex:
+            code, body = 400, {"error": f"Chat: {ex}"}
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
 
 if __name__ == "__main__":
     web = "PORT" in os.environ  # definido pelo alojamento
