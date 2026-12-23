@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+#!/usr/bin/env python3
 """FPL Intelligence v0.1 (Python 3.9+, sem dependências).
 Uso: python fpl_intel.py  (depois abrir http://127.0.0.1:8000)"""
 import hmac, json, math, os, unicodedata, re, urllib.error, random, sqlite3, sys, webbrowser, time, urllib.request
@@ -88,11 +89,13 @@ def model(boot, fixtures, first_gw, live=()):
             xp=xp, next=xp[gws[0]], total=round(sum(xp.values()), 1), sd=round(math.sqrt(var), 1),
             start=round(100 * avail * start), conf="alta" if m > 900 and avail == 1 else "média" if m > 360 and avail >= .75 else "baixa",
             news=p.get("news", ""), news_at=(p.get("news_added") or "")[:16].replace("T", " "), minutes=m)
-    for pos in range(1, 5):
-        pool = sorted(q["total"] for q in players.values() if q["pos"] == pos and q["minutes"] >= 180)
-        for q in players.values():
-            if q["pos"] == pos:
-                q["rating"] = round(100 * sum(v < q["total"] for v in pool) / max(len(pool), 1))
+    for pos in range(1, 5):  # 50 = titular mediano na posição; 95 = média dos 3 melhores
+        same = [q for q in players.values() if q["pos"] == pos]
+        regs = sorted(q["total"] for q in same if q["start"] >= 60) or [1]
+        med, elite = max(regs[len(regs) // 2], .1), sum(regs[-3:]) / len(regs[-3:])
+        for q in same:
+            t = q["total"]
+            q["rating"] = round(min(100, 50 * t / med if t <= med else 50 + 45 * (t - med) / max(elite - med, .1)))
     ticker = [dict(club=teams[t]["short_name"], avg=sum(d for g in gws for _, d, _ in cal[t][g]) / max(1, sum(len(cal[t][g]) for g in gws)) or 5,
         gws=[[[teams[o]["short_name"] + (" (C)" if h else " (F)"), d] for o, d, h in cal[t][g]] for g in gws]) for t in teams]
     return players, gws, sorted(ticker, key=lambda r: r["avg"])
@@ -212,7 +215,7 @@ def analyse(team_id, ft_override=None, swaps=()):
     top = max(p["next"] for p in players.values()) or 1
     cats = {"Onze inicial": avg([p["rating"] for p in xi]), "Banco": avg([p["rating"] for p in bench]),
         "Ataque": avg([p["rating"] for p in xi if p["pos"] > 2]), "Defesa": avg([p["rating"] for p in xi if p["pos"] < 3]),
-        "Titularidade": avg([p["start"] for p in xi]), "Calendário": avg([min(100, 100 * (5 - next(r["avg"] for r in ticker if r["club"] == p["club"])) / 3) for p in xi]),
+        "Titularidade": avg([max(0, 2 * p["start"] - 100) for p in xi]), "Calendário": avg([max(0, min(100, 50 + 50 * (3 - next(r["avg"] for r in ticker if r["club"] == p["club"])))) for p in xi]),
         "Capitão": round(100 * cap["next"] / top), "Diferenciação": round(100 - min(100, sum(p["own"] for p in xi) / 11 * 2))}
     weights = [.3, .08, .12, .1, .15, .12, .1, .03]
     rating = round(sum(min(v, 100) * w for v, w in zip(cats.values(), weights)))
@@ -348,7 +351,7 @@ if(d.error){$('o').textContent=d.error;return}$('cb').hidden=!d.chat;
 const all=[...d.xi,...d.bench],news=all.filter(p=>p.news);
 $('o').innerHTML=(d.demo?'<p class="w">DEMONSTRAÇÃO: jogadores, equipas e números são fictícios.</p>':'')+
 `<h2>Relatório GW${d.gw}: ${e(d.info.name)}</h2><p>Prazo: ${new Date(d.deadline).toLocaleString('pt-PT')}. Banco £${d.bank}m, ${d.ft} transferência(s) (estimativa). Pontos ${d.info.points??'–'}, ranking ${d.info.rank??'–'}.<br><small>Fonte: API oficial FPL, lida em ${d.updated}. Ratings e xP são previsões deste modelo.</small></p>
-<span class="big">${d.rating}</span>/100`+tab(['Categoria','Nota',''],Object.entries(d.cats).map(([k,v])=>[k,v,`<meter max="100" value="${v}"></meter>`]))+
+<span class="big">${d.rating}</span>/100<br><small>Jogadores: 50 = titular mediano na posição, 95 = nível dos melhores.</small>`+tab(['Categoria','Nota',''],Object.entries(d.cats).map(([k,v])=>[k,v,`<meter max="100" value="${v}"></meter>`]))+
 `<h2>O que eu faria</h2><p><b class="x">${e(d.advice)}</b><br>Capitão: ${e(d.cap.name)} (${d.cap.next} xP). Vice: ${e(d.vice.name)} (${d.vice.next} xP).</p>
 <h2>Onze recomendado</h2>`+squad(d.xi,d)+'<h2>Banco, por ordem</h2>'+squad(d.bench,d)+
 '<h2>Três melhores transferências</h2>'+tab(['Sai','Entra','Dif. £','Ganho 5 GW','Titular','Confiança','Risco'],d.moves.map(m=>[e(m.out.name),e(m.inn.name),m.diff,'<b class="x">+'+m.gain+'</b>',m.inn.start+'%',m.inn.conf,e(m.inn.news||'Sem alerta oficial')]))+
