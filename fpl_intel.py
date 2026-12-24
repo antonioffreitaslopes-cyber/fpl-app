@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-#!/usr/bin/env python3
 """FPL Intelligence v0.1 (Python 3.9+, sem dependências).
 Uso: python fpl_intel.py  (depois abrir http://127.0.0.1:8000)"""
 import hmac, json, math, os, unicodedata, re, urllib.error, random, sqlite3, sys, webbrowser, time, urllib.request
@@ -252,13 +251,23 @@ def find(name, pool):
 
 hits = []
 
-def groq(body):
-    req = urllib.request.Request("https://api.groq.com/openai/v1/chat/completions", json.dumps(body).encode(),
-        {"Authorization": "Bearer " + os.environ["GROQ_API_KEY"], "Content-Type": "application/json", "User-Agent": "fpl-intel"})
+def ai_key():
+    return os.environ.get("OPENROUTER_API_KEY") or os.environ.get("GROQ_API_KEY")
+
+def groq(body):  # OpenRouter se houver chave, senão Groq (mesmo formato)
+    url = "https://api.groq.com/openai/v1/chat/completions"
+    if os.environ.get("OPENROUTER_API_KEY"):
+        url = "https://openrouter.ai/api/v1/chat/completions"
+        body.update(model=os.environ.get("CHAT_MODEL", "openrouter/free"), max_tokens=2000)
+        body.pop("max_completion_tokens", None); body.pop("reasoning_effort", None)
+    req = urllib.request.Request(url, json.dumps(body).encode(), {"Authorization": "Bearer " + ai_key(), "Content-Type": "application/json", "User-Agent": "fpl-intel"})
     try:
         return json.load(urllib.request.urlopen(req, timeout=90))["choices"][0]["message"]
     except urllib.error.HTTPError as ex:
-        raise ValueError("limite gratuito atingido, espera um minuto." if ex.code in (413, 429) else f"Groq respondeu {ex.code}.")
+        raise ValueError({401: "chave inválida.", 404: "sem modelo disponível, vê a privacidade no OpenRouter.", 413: "pedido demasiado grande.",
+            429: "limite gratuito atingido, tenta mais tarde."}.get(ex.code, f"o serviço de IA respondeu {ex.code}."))
+    except KeyError:
+        raise ValueError("o modelo gratuito falhou, tenta de novo.")
 
 def tool(name, desc, *args):
     return {"type": "function", "function": {"name": name, "description": desc, "parameters": {"type": "object", "properties": {a: {"type": "string"} for a in args}, "required": list(args)}}}
@@ -273,8 +282,8 @@ def brief(d):
         "DIFERENCIAIS: " + "; ".join(map(f, d["diffs"][:4])), "CALENDÁRIO mais fácil: " + ", ".join(f"{t['club']} {t['avg']:.1f}" for t in d["ticker"][:6]), *d["chips"]])
 
 def chat(q):
-    if not os.environ.get("GROQ_API_KEY"):
-        raise ValueError("Falta GROQ_API_KEY no servidor. Usa o botão Copiar resumo.")
+    if not ai_key():
+        raise ValueError("Falta OPENROUTER_API_KEY no servidor. Usa o botão Copiar resumo.")
     hits[:] = [t for t in hits if time.time() - t < 600]
     if len(hits) >= 30:
         raise ValueError("Demasiados pedidos, espera uns minutos.")
@@ -290,10 +299,10 @@ def chat(q):
     d, links = analyse(tid, ft, q.get("swaps", [])), []
     msgs = [{"role": "assistant" if m["role"] == "assistant" else "user", "content": str(m["content"])[:600]} for m in q["messages"][-6:]]
     for step in range(3):
-        system = ("Analista FPL crítico e independente. Português de Portugal, curto. Usa só os dados abaixo (xP é de um modelo não validado) ou pesquisa; nunca inventes. "
+        system = ("Analista FPL crítico e independente. Português de Portugal, curto. Usa só os dados abaixo (xP é de um modelo não validado) ou pesquisa; nunca inventes. Sem ferramenta de pesquisa, só conheces as notícias da FPL indicadas abaixo. "
             f"Hoje {datetime.now():%d/%m/%Y}.{' DADOS FICTÍCIOS.' if DEMO else ''}\n" + brief(d))
         r = groq({"model": os.environ.get("CHAT_MODEL", "openai/gpt-oss-120b"), "messages": [{"role": "system", "content": system}] + msgs,
-            "tools": TOOLS, "tool_choice": "auto" if step < 2 else "none", "reasoning_effort": "low", "max_completion_tokens": 1200})
+            "tools": TOOLS[:1] if os.environ.get("OPENROUTER_API_KEY") else TOOLS, "tool_choice": "auto" if step < 2 else "none", "reasoning_effort": "low", "max_completion_tokens": 1200})
         calls = r.get("tool_calls")
         if not calls:
             break
@@ -388,7 +397,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError(f"{new['name']} já está no plantel.")
                     d = analyse(tid, max(0, min(5, int(ft))) if ft else None, d["swaps"] + [[old["id"], new["id"]]])
                 d.pop("players")
-                d["chat"] = bool(os.environ.get("GROQ_API_KEY"))
+                d["chat"] = bool(ai_key())
                 body = json.dumps(d)
             except Exception as ex:
                 code, body = 400, json.dumps({"error": f"Não foi possível analisar: {ex}"})
